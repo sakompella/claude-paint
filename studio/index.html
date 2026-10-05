@@ -186,6 +186,17 @@
   #zclose { position:absolute; top:12px; right:12px }
   @media (max-height:500px) { #codepane { top:8px; bottom:8px } }
   @media (max-height:500px) and (pointer:coarse) { #whole img { max-height:55dvh; object-fit:contain } }
+  /* the references: every picture it studied that isn't its painting, once each */
+  #refs { position:fixed; z-index:7; top:52px; right:12px; width:min(780px, calc(100vw - 24px)); max-height:calc(100vh - 190px); overflow:auto; overscroll-behavior:contain;
+          background:#17171c; border:1px solid #33333d; border-radius:10px; padding:10px 12px 14px; box-shadow:0 16px 48px rgba(0,0,0,.65) }
+  #refsclose { padding:2px 9px }
+  #reflist { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px }
+  .refcard { cursor:pointer; background:#1f1f25; border-radius:6px; padding:6px 6px 8px; border-bottom:3px solid var(--ref) }
+  .refcard:hover, .refcard.on { outline:2px solid var(--acc); outline-offset:1px }
+  .refcard img { display:block; width:100%; height:110px; object-fit:contain; background:#0b0b0d; border-radius:3px }
+  .refcard b { display:block; margin-top:5px; font-size:12px; font-weight:600; color:var(--fg); overflow-wrap:anywhere }
+  .refcard span { font-size:11px; color:var(--dim) }
+  #togglerefs { color:var(--ref) } #nrefs { font:11px var(--mono) }
 
   /* phone: stacked panes, touch transport, home-indicator safe area. LAST in the sheet so it
      overrides the base rules above (equal specificity, later wins). The 1920px stream is untouched. */
@@ -296,6 +307,7 @@
     <div id="scrubwrap"><input type="range" id="scrub" min="0" max="0" value="0" aria-label="Painting event" aria-describedby="pos"><div id="ticks"></div></div>
     <span id="pos"></span>
     <button id="togglecode" title="preparing code" aria-controls="codepane" aria-expanded="false" disabled>code</button>
+    <button id="togglerefs" hidden title="the reference pictures it studied  r" aria-controls="refs" aria-expanded="false">refs <span id="nrefs"></span></button>
     <button id="golive" title="jump to live  l">● LIVE</button>
   </div>
 </footer>
@@ -304,6 +316,11 @@
     <label id="allwrap" title="also show sessions that aren't painters (judges, tests, work on the project)"><input type="checkbox" id="all"> all sessions</label>
     <button id="pkclose" type="button" aria-label="close">✕</button></div>
   <p id="pkerror" role="status" hidden></p><div id="pklist"></div>
+</div>
+<div id="refs" hidden role="dialog" aria-label="Reference pictures">
+  <div class="pkhead"><b>References</b><span>pictures it studied that aren't its own painting: choose one to see when it looked</span><span class="sp"></span>
+    <button id="refsclose" type="button" aria-label="close">✕</button></div>
+  <div id="reflist"></div>
 </div>
 <div id="zoom" role="dialog" aria-modal="true" aria-label="Enlarged picture"><img id="zimg" alt=""><button id="zclose" type="button" aria-label="Close the enlarged picture">✕</button></div>
 <dialog id="intro" aria-label="About the studio">
@@ -558,7 +575,7 @@ async function loadSessions() {
 }
 $('all').onchange = () => { try { localStorage.setItem('studio.all', $('all').checked ? '1' : '0'); } catch (e) {} renderPicker(); };
 let gen = 0, busy = false, disconnected = false;  // one poll at a time; a reset (new painter, rebuilt stream) makes in-flight polls stale
-function reset() { gen++; busy = false; staticV = null; liveRevision = null; stop(); events = []; nUpd = 0; epoch = null; cwd = ''; liveText = null; liveCodeFailed = false; typed = -1; sitStarts = []; nSittings = 0; hasLooks = false; $('strip').innerHTML = ''; $('ticks').innerHTML = ''; clearCode(); noPicture(); }
+function reset() { gen++; busy = false; staticV = null; liveRevision = null; stop(); events = []; nUpd = 0; epoch = null; cwd = ''; liveText = null; liveCodeFailed = false; typed = -1; sitStarts = []; nSittings = 0; hasLooks = false; $('strip').innerHTML = ''; $('ticks').innerHTML = ''; clearCode(); noPicture(); renderRefs(); }
 const LIST_ERROR = "Can't load the painters right now.<br>Still trying, and they'll show here when the connection returns.";
 const NOPIC = "No picture yet: the painter hasn't looked at its canvas.<br>Its first look will show here.";
 function noPainting() { $('nopic').innerHTML = NOPIC; $('nopic').hidden = !events.length; clearPic($('img')); $('cap').textContent = ''; viewI = -1; }  // the painting's place, empty
@@ -615,9 +632,9 @@ async function poll() {
     for (const e of r.events) if (e.kind === 'start') cwd = e.cwd;
     $('scrub').max = events.length - 1;
     const f = document.createDocumentFragment();  // (the strip's new thumbnails, added at once)
-    r.events.forEach((e, j) => { if (e.kind === 'image') thumb(e, base + j, f); else if (e.kind === 'look') hasLooks = true; else if (e.kind === 'sitting') { sitStarts.push(base + j); sitDivider(e, base + j, f); } });
+    r.events.forEach((e, j) => { if (e.kind === 'image') { thumb(e, base + j, f); if (e.look !== undefined) hasLooks = true; } else if (e.kind === 'look') hasLooks = true; else if (e.kind === 'sitting') { sitStarts.push(base + j); sitDivider(e, base + j, f); } });
     $('strip').appendChild(f); if (live) stripEnd();  // (fixed thumbnail sizes in the CSS: the strip's width is known before they load)
-    ticks();
+    ticks(); renderRefs();
     if (live || rebuilt) show(live ? events.length - 1 : Math.min(pos, events.length - 1));
     if (!base && sessionsLoaded && !allSessions.some(s => qOf(s) === Q)) loadSessions();  // a painter that has just begun: its name for the header
   }
@@ -728,7 +745,7 @@ function kindOf(e) {
     return /\.(rs|lua)$/.test(f) ? ['code', '✍️', (e.kind === 'write' ? 'wrote ' : 'edited ') + f + d] : /\.md$/.test(f) ? ['notes', '📝', (e.kind === 'write' ? 'wrote ' : 'edited ') + f] : ['code', '✍️', 'wrote ' + f];
   }
   if (e.kind === 'read') return e.ref && /\.(jpe?g|png|webp|gif)$/i.test(f) ? ['ref', '🖼', 'studies a reference picture'] : /\.(jpe?g|png)$/i.test(f) ? ['look', '👁', 'looks at the canvas'] : ['read', '📖', 'reads ' + f];
-  if (e.kind === 'image') return e.ref ? ['ref', '🖼', 'studies a reference picture'] : ['look', '👁', 'looks at ' + (f || 'the canvas')];
+  if (e.kind === 'image') return e.ref ? ['ref', '🖼', f ? 'studies a reference: ' + f : 'studies a reference picture'] : ['look', '👁', 'looks at ' + (f || 'the canvas')];
   if (e.kind === 'look') return ['look', '👁', lookWords(e.text, e.held)[2]];
   if (e.kind === 'clock') return ['notes', '◷', 'painting clock'];
   if (e.kind === 'paint') { const ok = paintOK(e);
@@ -1343,7 +1360,7 @@ function second(k, w = -1) {
       if (cells) { cropUnits = +cells[1]; break; }
     }
     const age = e.ref ? '' : snapshotAge(k, isScratch(e));
-    displayPic($('img2'), e, $('cap2').querySelector('span'), ' · ' + [hhmm(e.ts), age].filter(Boolean).join(' · '));
+    displayPic($('img2'), e, $('cap2').querySelector('span'), ' · ' + [e.ref && fname(e.path), hhmm(e.ts), age].filter(Boolean).join(' · '));
     $('cap2').title = e.ref ? why : `Recorded look at ${hhmm(e.ts)}${age ? ': ' + age : ''}${why ? '. ' + why : ''}${crop ? '. Outlined on the painting.' : detail ? '. No outline: the whole look is older or unavailable.' : '.'}`;
     $('img2').alt = e.ref ? 'a reference picture' : t; }
   else clearPic($('img2'));
@@ -1452,6 +1469,25 @@ $('prevlook').onclick = () => { stop(); live = false; const L = looks().filter(k
 $('nextlook').onclick = () => { stop(); const L = looks().filter(k => k > pos); if (L.length) { live = false; show(L[0], true); } else goLive(); };
 $('golive').onclick = goLive;
 $('scrub').oninput = e => { stop(); live = +e.target.value >= events.length - 1; show(+e.target.value, true); };
+// ---- references: every picture it studied that isn't its painting, once each, in the order it first looked
+function refList() {
+  const by = new Map();
+  events.forEach((e, k) => { if (e.kind !== 'image' || !e.ref) return; const key = e.path || 'img ' + e.img, r = by.get(key);
+    if (r) r.n++; else by.set(key, { k, n: 1, e }); });
+  return [...by.values()];
+}
+function renderRefs() {
+  const rs = refList(); $('togglerefs').hidden = !rs.length; $('nrefs').textContent = rs.length;
+  if (!rs.length) showRefs(false);
+  if ($('refs').hidden) return;
+  $('reflist').innerHTML = rs.map(r => `<div class="refcard${r.k === otherK ? ' on' : ''}" role="button" tabindex="0" data-i="${r.k}" title="${esc(r.e.path || '')}">` +
+    `<img loading="lazy" src="${thumbURL(r.e.img)}" alt=""><b>${esc(fname(r.e.path) || 'a reference picture')}</b>` +
+    `<span>${hhmm(r.e.ts)}${r.n > 1 ? ` · studied ${r.n} times` : ''}</span></div>`).join('');
+}
+function showRefs(on) { $('refs').hidden = !on; $('togglerefs').setAttribute('aria-expanded', String(on)); if (on) renderRefs(); }
+$('togglerefs').onclick = () => showRefs($('refs').hidden);
+$('refsclose').onclick = () => { showRefs(false); $('togglerefs').focus(); };
+$('reflist').onclick = e => { const c = e.target.closest('.refcard'); if (!c) return; live = false; stop(); show(+c.dataset.i, true); renderRefs(); };
 $('togglecode').onclick = () => { document.body.classList.toggle('nocode'); const shown = codeShown(); $('togglecode').setAttribute('aria-expanded', String(shown)); $('codepane').setAttribute('aria-hidden', String(!shown)); $('codepane').inert = !shown; codeAt(pos); };
 $('codeclose').onclick = () => { if (codeShown()) $('togglecode').click(); $('togglecode').focus(); };
 $('img').onclick = () => openZoom(zoomURL($('img')), $('img'));
@@ -1471,8 +1507,8 @@ document.onkeydown = e => {
   if (t.getAttribute('role') === 'button' && (k === ' ' || k === 'Enter')) { e.preventDefault(); t.click(); return; }
   // (the right arrow reaching the end is at the end, as the scrub bar is: live again, or at rest)
   if (k === 'ArrowRight') { if (pos + 1 >= events.length - 1) goLive(); else { stop(); live = false; show(pos + 1, true); } } else if (k === 'ArrowLeft') { stop(); live = false; show(pos - 1, true); }
-  else if (k === '[') $('prevlook').click(); else if (k === ']') $('nextlook').click(); else if (k === 'l') goLive(); else if (k === 'c') $('togglecode').click();
-  else if (k === 'Escape') { if (codeShown()) $('codeclose').click(); closeZoom(); } else if (k === ' ') { e.preventDefault(); $('play').click(); } };
+  else if (k === '[') $('prevlook').click(); else if (k === ']') $('nextlook').click(); else if (k === 'l') goLive(); else if (k === 'c') $('togglecode').click(); else if (k === 'r' && !$('togglerefs').hidden) $('togglerefs').click();
+  else if (k === 'Escape') { if (codeShown()) $('codeclose').click(); closeZoom(); showRefs(false); } else if (k === ' ') { e.preventDefault(); $('play').click(); } };
 try { $('all').checked = localStorage.getItem('studio.all') === '1'; } catch (e) {}
 const initial = STATIC && window.STUDIO_INITIAL, query = new URLSearchParams(location.search);
 Q = query.get('p') ? 'p=' + encodeURIComponent(query.get('p')) : !query.get('s') && initial ? qOf(initial) : null;

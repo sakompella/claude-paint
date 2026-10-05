@@ -1473,7 +1473,7 @@ const $ = id => {
 const document = {createDocumentFragment:() => ({})};
 const stop = noop, clearCode = noop, noPicture = noop, stripEnd = noop, ticks = noop,
   refreshLiveCode = noop, warmSoon = noop, codeAt = noop, journal = noop, journalScroll = noop,
-  doing = noop, ago = noop, outcomeLabel = noop, qOf = noop, easelClockAt = noop;
+  doing = noop, ago = noop, outcomeLabel = noop, qOf = noop, easelClockAt = noop, renderRefs = noop;
 const P = () => 'fixture', stopped = () => true, sittingAt = () => 0, paintedFor = () => 0, fmt = String;
 let renders = 0;
 const pictures = () => renders++;
@@ -1664,3 +1664,59 @@ def test_featured_is_the_live_painting_else_the_newest_whatever_its_outcome():
     assert E.featured([old, paused, capped])["p"] == "paused"
     assert E.featured([old, paused, capped, live])["p"] == "live"
     assert E.featured([]) is None
+
+
+def png_shaped(w, h):
+    """A w x h PNG, as base64 (the studio reads only its shape)."""
+    import base64
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h)).save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def ipython(i, code):
+    return line({"type": "message", "message": {"role": "assistant", "content": [
+        {"type": "toolCall", "id": i, "name": "ipython", "arguments": {"code": code}}]}})
+
+
+def attached(i, pictures):
+    """Prime Agent's reply to an attach_image call: the files it loaded, named in order, and their pictures."""
+    names = ", ".join(name for name, _ in pictures)
+    content = [{"type": "text", "text": f"Loaded {len(pictures)} image(s) into context: {names}"}]
+    content += [{"type": "image", "mimeType": "image/png", "data": data} for _, data in pictures]
+    return line({"type": "message", "message": {"role": "toolResult", "toolCallId": i, "isError": False, "content": content}})
+
+
+def test_pictures_a_prime_agent_painter_attaches_are_told_apart(home, server):
+    _, studio, log = home
+    canvas, crop, other = png_shaped(16, 10), png_shaped(12, 14), png_shaped(14, 8)
+    pictures = [  # (what the painter attached, what the studio should make of it: its look, a reference)
+        (("latest.png", canvas), ("", False)),
+        (("/tmp/ref/ww_small.jpg", other), (None, True)),
+        (("/Users/x/tmp/hyrule-research/gerudo/BotW_Gerudo_Town.png", other), (None, True)),
+        (("/tmp/ger_sheet.jpg", other), (None, True)),
+        (("c9_statue.png", crop), ("crop", False)),
+        (("latest.png", crop), ("crop", False)),
+        (("/tmp/val.png", canvas), ("mode value,squint", False)),
+        (("pal2.png", other), ("palette True", False)),
+        (("/Users/x/studio/out/easel/gerudo/gerudo.png", canvas), ("", False)),
+        (("lab_ice.png", canvas), (None, False)),
+        (("/tmp/studio_shot.png", other), (None, False)),
+    ]
+    log.write_text(start(str(studio)) + ipython("a1", "attach") + attached("a1", [p for p, _ in pictures]))
+    events = json.loads(server(f"/api/events?p={PAINTER}")[1])["events"]
+    shown = [(e["path"], (e.get("look"), e.get("ref", False))) for e in events if e["kind"] == "image"]
+    assert shown == [(p[0], want) for p, want in pictures]
+    assert all("look" not in e for e in events if e["kind"] == "image" and e["path"].endswith(("lab_ice.png", "studio_shot.png")))
+
+
+def test_the_picker_shows_a_prime_agent_painters_newest_whole_view_not_a_reference(home):
+    _, studio, log = home
+    canvas, ref = png_shaped(16, 10), png_shaped(14, 8)
+    log.write_text(start(str(studio))
+                   + ipython("a1", "x") + attached("a1", [("latest.png", canvas)])
+                   + ipython("a2", "y") + attached("a2", [("g_latest.png", canvas), ("c12_melons.png", png_shaped(5, 9))])
+                   + ipython("a3", "z") + attached("a3", [("/tmp/sheet.jpg", ref)]))
+    S._glances.clear()
+    assert S.glance([str(log)])["look"] == 1

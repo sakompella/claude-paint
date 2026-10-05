@@ -347,12 +347,12 @@ def parse(path):
 
 def _parse(path):
     # changed: indices of events whose result came in after them, in arrival order (see stream())
-    c = _cache.setdefault(path, {"offset": 0, "events": [], "images": [], "lights": {light: {} for light in DISPLAY_LIGHTS}, "display": {}, "calls": {}, "changed": [], "cwd": ""})
+    c = _cache.setdefault(path, {"offset": 0, "events": [], "images": [], "lights": {light: {} for light in DISPLAY_LIGHTS}, "display": {}, "calls": {}, "changed": [], "cwd": "", "canvas": {}})
     stat = os.stat(path)
     size = stat.st_size
     stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
     if size < c["offset"] or c.get("stamp") and (stamp[:2] != c["stamp"][:2] or size <= c.get("size", 0) and stamp != c["stamp"]):
-        c.update(offset=0, events=[], images=[], lights={light: {} for light in DISPLAY_LIGHTS}, display={}, calls={}, changed=[], cwd="")
+        c.update(offset=0, events=[], images=[], lights={light: {} for light in DISPLAY_LIGHTS}, display={}, calls={}, changed=[], cwd="", canvas={})
         c["generation"] = c.get("generation", 0) + 1
         c.pop("sig", None)
     c.update(stamp=stamp, size=size)
@@ -395,6 +395,8 @@ def _parse(path):
                         ev.update(kind="edit", path=a.get("path", ""), edits=edits)
                     elif name in ("bash", "bg_start"):
                         ev.update(kind="cmd", text=a.get("command", ""))
+                    elif name == "ipython":  # prime-agent's one tool: Python that drives the easel through bash()
+                        ev.update(kind="cmd", text=a.get("code", ""))
                     elif name == "read":
                         ev.update(kind="read", path=a.get("path", ""))
                         if in_reference(ev["path"], c["cwd"]):
@@ -433,38 +435,49 @@ def _parse(path):
                     ev["err"] = True
                 c["changed"].append(parent)
             picture_paths = re.findall(r"^(.+\.png)(?: \(.*)?$", txt, re.MULTILINE)
-            picture_n = 0
-            for x in content:
-                if x.get("type") == "image" and x.get("data"):
-                    idx = len(c["images"])
-                    c["images"].append((path, at, picture_n))
-                    src = c["events"][parent].get("path", "") if parent is not None else ""
-                    ev = {"ts": ts, "kind": "image", "img": idx, "path": src}
-                    display_path = ""
-                    if parent is not None and c["events"][parent]["kind"] == "look":
-                        ev["look"] = c["events"][parent]["text"]  # what the painter asked to see (see is_whole)
-                        if c["events"][parent].get("held"):
-                            ev["held"] = c["events"][parent]["held"]
-                        if picture_n < len(picture_paths):
-                            display_path = picture_paths[picture_n]
-                    elif parent is not None and c["events"][parent]["kind"] == "read" and not c["events"][parent].get("ref"):
-                        display_path = src
-                    if display_path and display_status(c["cwd"], display_path) is not None:
-                        ev["display_pending"] = True
-                        c["display"][idx] = (len(c["events"]), display_path)
-                    for light in DISPLAY_LIGHTS:
-                        lit = display_companion_path(c["cwd"], display_path, light) if display_path else None
-                        if lit:
-                            c["lights"][light][idx] = (lit, None, None)
-                            ev[light] = True
-                    picture_n += 1
-                    if re.search(r"palette (?!False)", ev.get("look", "")):
-                        chips = palette_board(base64.b64decode(x["data"]))
-                        if chips:
-                            ev["palette"] = chips
-                    if parent is not None and c["events"][parent].get("ref"):
-                        ev["ref"] = True  # a reference picture: never the painting
-                    c["events"].append(ev)
+            images = [x for x in content if x.get("type") == "image" and x.get("data")]
+            attached = []  # (path, look or REFERENCE) for each picture an ipython call attached
+            if images and parent is not None and c["events"][parent].get("name") == "ipython":
+                paths = attached_paths(txt)
+                looks = attached_looks(paths, [x["data"] for x in images], c["canvas"])
+                attached = list(zip(paths, looks)) + [("", REFERENCE)] * (len(images) - len(looks))
+            for picture_n, x in enumerate(images):
+                idx = len(c["images"])
+                c["images"].append((path, at, picture_n))
+                src = c["events"][parent].get("path", "") if parent is not None else ""
+                ev = {"ts": ts, "kind": "image", "img": idx, "path": src}
+                display_path = ""
+                if picture_n < len(attached):
+                    ev["path"], look = attached[picture_n]
+                    if look is REFERENCE:
+                        ev["ref"] = True
+                    else:
+                        display_path = ev["path"]
+                        if look is not None:
+                            ev["look"] = look
+                if parent is not None and c["events"][parent]["kind"] == "look":
+                    ev["look"] = c["events"][parent]["text"]  # what the painter asked to see (see is_whole)
+                    if c["events"][parent].get("held"):
+                        ev["held"] = c["events"][parent]["held"]
+                    if picture_n < len(picture_paths):
+                        display_path = picture_paths[picture_n]
+                elif parent is not None and c["events"][parent]["kind"] == "read" and not c["events"][parent].get("ref"):
+                    display_path = src
+                if display_path and display_status(c["cwd"], display_path) is not None:
+                    ev["display_pending"] = True
+                    c["display"][idx] = (len(c["events"]), display_path)
+                for light in DISPLAY_LIGHTS:
+                    lit = display_companion_path(c["cwd"], display_path, light) if display_path else None
+                    if lit:
+                        c["lights"][light][idx] = (lit, None, None)
+                        ev[light] = True
+                if re.search(r"palette (?!False)", ev.get("look", "")):
+                    chips = palette_board(base64.b64decode(x["data"]))
+                    if chips:
+                        ev["palette"] = chips
+                if parent is not None and c["events"][parent].get("ref"):
+                    ev["ref"] = True  # a reference picture: never the painting
+                c["events"].append(ev)
         elif role == "user":
             t = _text(content)
             if t.strip():
@@ -698,6 +711,70 @@ def is_whole(look):
     return not re.search(r"crop|mode|light|compare|hold|(?:^|, )(?:ref|mask) |(?:palette|survey|scratch) (?!False)", look)
 
 
+ATTACHING = object()  # in a glance's calls: an ipython call, whose reply may attach pictures (see attached_looks)
+REFERENCE = object()  # a reference picture (a glance's read of one, or a picture attached that isn't the canvas)
+
+
+# Prime Agent has no look tool: its `ipython` tool loads pictures with attach_image, whose reply names them in order
+# ("Loaded 2 image(s) into context: latest.png, /tmp/ref/ww.jpg"). What each one shows is read off where it lives and
+# the names its painter gives it:
+# - a reference: a file in a folder named ref, refs, reference(s) or one whose name holds "research", or a file whose
+#   name holds "sheet" (a contact sheet of references) or starts with "ref";
+# - the whole canvas: latest.png, g_latest.png, canvas*.png, an easel look (look-0007.png) or an easel render
+#   (out/easel/<session>/<name>.png), unless its shape says it's a crop;
+# - the canvas in grays or squinting: a name with "val", "value" or "squint";
+# - a crop: c<n>*.png, link*.png or a name with "crop"; the palette: a name starting with "pal".
+# Anything else (a test canvas, a sketch, a screenshot) is a picture it opened: neither the painting nor a reference.
+ATTACHED = re.compile(r"Loaded \d+ image\(s\) into context: (.*)")
+REFERENCE_DIR = re.compile(r"refs?|references?|.*research.*")
+REFERENCE_NAME = re.compile(r"ref.*|.*sheet.*")
+CANVAS_WHOLE = re.compile(r"(?:g_)?latest\.png|canvas[\w-]*\.png|look-\d+\.png")
+EASEL_RENDER = re.compile(r".*/out/easel/[^/]+/[^/]+\.png")
+CANVAS_VALUE = re.compile(r".*(?:val|squint).*\.png")
+CANVAS_PART = re.compile(r"c\d+\w*\.png|link\d*\.png|.*crop.*")
+
+
+def attached_paths(text):
+    """The files an attach_image reply loaded, in order ([] for any other reply)."""
+    m = ATTACHED.search(text or "")
+    return [p.strip() for p in m.group(1).split(", ")] if m else []
+
+
+def image_aspect(b64):
+    """Width / height of a base64 picture, or None if it can't be read."""
+    try:
+        w, h = Image.open(io.BytesIO(base64.b64decode(b64))).size
+    except (OSError, ValueError):
+        return None
+    return w / h if h else None
+
+
+def attached_looks(paths, images_b64, canvas):
+    """What each attached picture shows: a look request ("" the whole canvas, "crop", "mode value,squint",
+    "palette True"), REFERENCE, or None for a picture it opened that is neither. canvas holds the canvas's shape
+    ("aspect"), learned from the first whole view and kept across calls."""
+    looks = []
+    for path, b64 in zip(paths, images_b64):
+        name, aspect = os.path.basename(path).lower(), image_aspect(b64)
+        folders = os.path.dirname(path).lower().split("/")
+        if canvas.get("aspect") is None and aspect is not None and CANVAS_WHOLE.fullmatch(name):
+            canvas["aspect"] = aspect
+        same_shape = aspect is not None and canvas.get("aspect") is not None and abs(aspect / canvas["aspect"] - 1) < 0.03
+        if any(REFERENCE_DIR.fullmatch(f) for f in folders) or REFERENCE_NAME.fullmatch(name):
+            looks.append(REFERENCE)
+        elif name.startswith("pal"):
+            looks.append("palette True")
+        elif CANVAS_VALUE.fullmatch(name):
+            looks.append("mode value,squint" if same_shape else "crop, mode value")
+        elif CANVAS_WHOLE.fullmatch(name) or EASEL_RENDER.fullmatch(path.lower()):
+            looks.append("" if same_shape else "crop")
+        elif CANVAS_PART.fullmatch(name):
+            looks.append("crop")
+        else:
+            looks.append(None)
+    return looks
+
+
 # a closing reply that begins with the painting's title: "**The Silent Shore**", "### *Hünengrab im Abendlicht* (...)",
 # also after an opening kaomoji ("(ᵔᴥᵔ) **The Old Willow at Evening**")
 TITLE = re.compile(r"\s*(?:\([^)\n]{1,16}\)\S{0,3}\s+)?(?:#{1,6}\s*)?(\*\*?|__?)([^*_\n]{2,100}?)\1(?![*_\w])")
@@ -749,7 +826,6 @@ def runner_title(painter):
     return lanes().get(painter, (None,) * 6)[5]
 
 
-REFERENCE = object()  # in a glance's calls: a read of a reference picture
 _warm = None  # the server's first scan of every painter for the picker: set when done (None: scan on request)
 _glances = {}  # path -> what the picker needs from one session file, read incrementally without keeping images
 _thumbnails = OrderedDict()
@@ -770,7 +846,7 @@ def _glance_file(path):
         size = stat.st_size
         stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
         if not g or size < g["offset"] or stamp[:2] != g["stamp"][:2] or size <= g["size"] and stamp != g["stamp"]:
-            g = _glances[path] = {"offset": 0, "calls": {}, "n": 0, "whole": None, "last": None, "whole_version": None, "last_version": None, "pending": [], "say": "", "last_kind": None, "cwd": "", "worked": False, "concepts": False}
+            g = _glances[path] = {"offset": 0, "calls": {}, "n": 0, "whole": None, "last": None, "whole_version": None, "last_version": None, "pending": [], "say": "", "last_kind": None, "cwd": "", "worked": False, "concepts": False, "canvas": {}}
         g.update(stamp=stamp, size=size)
         with open(path, "rb") as fh:
             fh.seek(g["offset"])
@@ -817,24 +893,28 @@ def _glance_file(path):
                             a = x.get("arguments") or {}
                             g["calls"][x.get("id")] = (look_text(a) if x.get("name") == "look" else REFERENCE
                                                        if x.get("name") == "read" and in_reference(a.get("path", ""), g["cwd"])
-                                                       else None)
+                                                       else ATTACHING if x.get("name") == "ipython" else None)
                 elif m.get("role") == "toolResult":
                     look, k = g["calls"].get(m.get("toolCallId")), 0
-                    paths = re.findall(r"^(.+\.png)(?: \(.*)?$", _text(content), re.MULTILINE)
-                    for x in content:
-                        if x.get("type") == "image" and x.get("data"):
-                            g["last_kind"] = "image"
-                            field = "last" if look is None else "whole" if look is not REFERENCE and is_whole(look) else None
-                            if field:
-                                version = hashlib.sha256(x["data"].encode()).hexdigest()
-                                display_path = paths[k] if k < len(paths) else ""
-                                candidate = (g["n"], at, k)
-                                if display_status(g["cwd"], display_path) is None:
-                                    g[field], g[field + "_version"] = candidate, version
-                                else:
-                                    g["pending"].append((field, candidate, version, display_path))
-                            g["n"] += 1
-                            k += 1
+                    images = [x for x in content if x.get("type") == "image" and x.get("data")]
+                    looks, paths = [look] * len(images), re.findall(r"^(.+\.png)(?: \(.*)?$", _text(content), re.MULTILINE)
+                    if look is ATTACHING and images:
+                        paths = attached_paths(_text(content))
+                        looks = attached_looks(paths, [x["data"] for x in images], g["canvas"])
+                        looks += [REFERENCE] * (len(images) - len(looks))
+                    for x, look in zip(images, looks):
+                        g["last_kind"] = "image"
+                        field = "last" if look is None else "whole" if look is not REFERENCE and is_whole(look) else None
+                        if field:
+                            version = hashlib.sha256(x["data"].encode()).hexdigest()
+                            display_path = paths[k] if k < len(paths) else ""
+                            candidate = (g["n"], at, k)
+                            if display_status(g["cwd"], display_path) is None:
+                                g[field], g[field + "_version"] = candidate, version
+                            else:
+                                g["pending"].append((field, candidate, version, display_path))
+                        g["n"] += 1
+                        k += 1
         for pending in list(g["pending"]):
             field, candidate, version, display_path = pending
             status = display_status(g["cwd"], display_path)
