@@ -5,7 +5,9 @@
 """The studio: watch a painter paint, live or replayed.
 
 Reads a painter's pi session logs (~/.pi/agent/sessions/<folder>/*.jsonl, one
-per sitting, stitched into one timeline):
+per sitting, stitched into one timeline; or Prime Agent's, ~/.prime/agent/sessions/*.jsonl,
+filed by their working directory, with the easel's paint, look and note read from
+the mcp.call_tool calls in its python_repl cells):
 every program write and edit, every command, every image the painter
 looked at (the log holds the image bytes it saw) and its words. Serves a
 page with the code on the left, the latest look on the right and a
@@ -13,9 +15,11 @@ timeline to scrub. Read-only: it never touches the painter.
 
     uv run studio/studio.py            # then open http://localhost:8765
     uv run studio/studio.py --port 9000
+    uv run studio/studio.py --sessions ~/.prime/agent/sessions    # Prime Agent's logs
     uv run studio/studio.py --host "$(tailscale ip -4)"   # from your other devices
 """
 import argparse
+import ast
 import base64
 import binascii
 import glob
@@ -27,6 +31,7 @@ import os
 import re
 import threading
 import urllib.parse
+import warnings
 from collections import OrderedDict
 from datetime import datetime
 from PIL import Image
@@ -276,14 +281,39 @@ def short(d):
     return d.strip("-").split("-src-a-")[-1]
 
 
+_cwds = {}  # path -> the working directory a Prime Agent log's first line records
+
+
+def cwd_folder(path):
+    """The folder name of a session log kept directly in SESSIONS, as Prime Agent keeps them: the name of the working
+    directory its first line records ("" while that line isn't written yet)."""
+    if path not in _cwds:
+        try:
+            with open(path, "rb") as fh:
+                _cwds[path] = json.loads(fh.readline()).get("cwd", "")
+        except (OSError, ValueError):
+            return ""
+    return os.path.basename(_cwds[path].rstrip("/"))
+
+
+def session_files():
+    """(folder, path) for each session log that may be a painter's: pi's, in a folder per working directory with
+    paint in its name, and Prime Agent's, in SESSIONS itself, by the name of the working directory."""
+    for f in glob.glob(os.path.join(SESSIONS, "*paint*", "*.jsonl")):
+        yield os.path.basename(os.path.dirname(f)), f
+    for f in glob.glob(os.path.join(SESSIONS, "*.jsonl")):
+        folder = cwd_folder(f)
+        if "paint" in folder:
+            yield folder, f
+
+
 def list_sessions():
     """One entry per painter folder (its sittings stitched: {"p": short name}) and, for
     everything else, one per session file ({"s": path}); newest activity first."""
     files = {}
-    for f in glob.glob(os.path.join(SESSIONS, "*paint*", "*.jsonl")):
-        if not session_allowed(f):
-            continue
-        files.setdefault(os.path.basename(os.path.dirname(f)), []).append(f)
+    for folder, f in session_files():
+        if session_allowed(f):
+            files.setdefault(folder, []).append(f)
     out = []
     for d, fs in files.items():
         name = short(d)
@@ -328,16 +358,73 @@ def painter_files(name):
     for folder, ps in SPLIT.items():
         if name in ps:
             return sorted(f for f in glob.glob(os.path.join(SESSIONS, "*-src-a-" + folder + "--", ps[name] + "*.jsonl")) if session_allowed(f))
-    for d in glob.glob(os.path.join(SESSIONS, "*" + name + "*")):
-        if short(os.path.basename(d)) == name:
-            return sorted((f for f in glob.glob(os.path.join(d, "*.jsonl")) if session_allowed(f)), key=os.path.basename)
-    return []
+    return sorted((f for folder, f in session_files() if short(folder) == name and session_allowed(f)), key=os.path.basename)
 
 
 def _text(content):
     if isinstance(content, str):
         return content
     return "\n".join(x.get("text", "") for x in content if isinstance(x, dict) and x.get("type") == "text")
+
+
+EASEL_TOOLS = ("paint", "look", "note")
+
+
+def tool_calls(x):
+    """The (tool, arguments) pairs a toolCall block makes. pi calls the easel's tools directly. Prime Agent has one
+    tool, python_repl, and a painter calls the easel's through mcp.call_tool(server, tool, {...}) in its code: each
+    such call is one pair, in source order. Any other cell, or one whose arguments aren't written out as literals,
+    is one bash command."""
+    name, a = x.get("name"), x.get("arguments") or {}
+    if name != "python_repl":
+        return [(name, a)]
+    code = a.get("code", "")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # a cell's own invalid escapes are not the viewer's to report
+            tree = ast.parse(code)
+        found = []
+        for n in sorted((n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "call_tool"),
+                        key=lambda n: (n.lineno, n.col_offset)):
+            params = dict(zip(("server", "tool", "arguments"), n.args), **{k.arg: k.value for k in n.keywords})
+            tool = ast.literal_eval(params["tool"])
+            if tool in EASEL_TOOLS:
+                found.append((tool, ast.literal_eval(params["arguments"]) if "arguments" in params else {}))
+    except (SyntaxError, ValueError, KeyError):
+        found = []
+    return found or [("bash", {"command": code})]
+
+
+def tool_event(ts, name, a, id, cwd):
+    ev = {"ts": ts, "kind": "tool", "name": name, "id": id}
+    if name == "write":
+        ev.update(kind="write", path=a.get("path", ""), content=a.get("content", ""))
+    elif name == "edit":
+        edits = a.get("edits") or [{"oldText": a.get("oldText", ""), "newText": a.get("newText", "")}]
+        ev.update(kind="edit", path=a.get("path", ""), edits=edits)
+    elif name in ("bash", "bg_start"):
+        ev.update(kind="cmd", text=a.get("command", ""))
+    elif name == "read":
+        ev.update(kind="read", path=a.get("path", ""))
+        if in_reference(ev["path"], cwd):
+            ev["ref"] = True  # it reads from reference/ (see in_reference)
+    elif name == "paint":  # the painter harness's easel tools (round 19 on)
+        ev.update(kind="paint", code=a.get("lua", ""))
+        if a.get("scratch"):  # on the scratch canvas beside the painting
+            ev["scratch"] = True
+            if a.get("new_scratch"):
+                ev["new_scratch"] = True
+    elif name == "look":
+        ev.update(kind="look", text=look_text(a))
+    elif name == "note":
+        ev.update(kind="jnote", text=a.get("text", ""))
+    elif name == "notebook":
+        ev.update(kind="notebook", text=a.get("text", ""))
+    elif name == "ask_critic":
+        ev.update(kind="critic", text=a.get("note", ""))
+    else:
+        ev.update(text=json.dumps(a)[:300])
+    return ev
 
 
 def parse(path):
@@ -387,37 +474,13 @@ def _parse(path):
                 elif t == "thinking" and x.get("thinking", "").strip():
                     c["events"].append({"ts": ts, "kind": "think", "text": x["thinking"]})
                 elif t == "toolCall":
-                    name, a = x.get("name"), x.get("arguments", {}) or {}
-                    ev = {"ts": ts, "kind": "tool", "name": name, "id": x.get("id")}
-                    if name == "write":
-                        ev.update(kind="write", path=a.get("path", ""), content=a.get("content", ""))
-                    elif name == "edit":
-                        edits = a.get("edits") or [{"oldText": a.get("oldText", ""), "newText": a.get("newText", "")}]
-                        ev.update(kind="edit", path=a.get("path", ""), edits=edits)
-                    elif name in ("bash", "bg_start"):
-                        ev.update(kind="cmd", text=a.get("command", ""))
-                    elif name == "read":
-                        ev.update(kind="read", path=a.get("path", ""))
-                        if in_reference(ev["path"], c["cwd"]):
-                            ev["ref"] = True  # it reads from reference/ (see in_reference)
-                    elif name == "paint":  # the painter harness's easel tools (round 19 on)
-                        ev.update(kind="paint", code=a.get("lua", ""))
-                        if a.get("scratch"):  # on the scratch canvas beside the painting
-                            ev["scratch"] = True
-                            if a.get("new_scratch"):
-                                ev["new_scratch"] = True
-                    elif name == "look":
-                        ev.update(kind="look", text=look_text(a))
-                    elif name == "note":
-                        ev.update(kind="jnote", text=a.get("text", ""))
-                    elif name == "notebook":
-                        ev.update(kind="notebook", text=a.get("text", ""))
-                    elif name == "ask_critic":
-                        ev.update(kind="critic", text=a.get("note", ""))
-                    else:
-                        ev.update(text=json.dumps(a)[:300])
-                    c["calls"][x.get("id")] = len(c["events"])
-                    c["events"].append(ev)
+                    calls = tool_calls(x)
+                    for n, (name, a) in enumerate(calls):
+                        ev = tool_event(ts, name, a, x.get("id"), c["cwd"])
+                        if n == len(calls) - 1:  # the result belongs to the last
+                            c["calls"][x.get("id")] = len(c["events"])
+                        c["events"].append(ev)
+
         elif role == "toolResult" and isinstance(content, list):
             parent = c["calls"].get(m.get("toolCallId"))
             txt = _text(content)
@@ -839,13 +902,13 @@ def _glance_file(path):
                             g["last_kind"] = "think"
                         elif x.get("type") == "toolCall":  # a look's request; REFERENCE for a read from reference/
                             g["last_kind"] = "tool"
-                            if x.get("name") == "write_concepts":
+                            name, a = tool_calls(x)[-1]
+                            if name == "write_concepts":
                                 g["concepts"] = True
-                            if x.get("name") and x["name"] not in ("look", "read", "status", "log"):
+                            if name and name not in ("look", "read", "status", "log"):
                                 g["worked"] = True
-                            a = x.get("arguments") or {}
-                            g["calls"][x.get("id")] = (look_text(a) if x.get("name") == "look" else REFERENCE
-                                                       if x.get("name") == "read" and in_reference(a.get("path", ""), g["cwd"])
+                            g["calls"][x.get("id")] = (look_text(a) if name == "look" else REFERENCE
+                                                       if name == "read" and in_reference(a.get("path", ""), g["cwd"])
                                                        else None)
                 elif m.get("role") == "toolResult":
                     look, k = g["calls"].get(m.get("toolCallId")), 0
@@ -1178,7 +1241,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="e.g. this machine's Tailscale IP to watch from another of your devices")
-    ap.add_argument("--sessions", default=SESSIONS, help="where pi keeps its session logs")
+    ap.add_argument("--sessions", default=SESSIONS, help="where pi or Prime Agent keeps its session logs")
     ap.add_argument("--exclude-session", action="append", default=[], metavar="BASENAME", help="omit this session log from the picker and API (repeatable)")
     ap.add_argument("--public", action="store_true", help="painters only, home path and account name scrubbed (a link for others)")
     a = ap.parse_args()

@@ -2,6 +2,7 @@
 
     uv run --with pytest pytest studio
 """
+import base64
 import http.server
 import io
 import json
@@ -16,6 +17,7 @@ import urllib.error
 import urllib.request
 
 import pytest
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -101,6 +103,37 @@ def test_a_late_result_reaches_a_client_that_already_had_the_call(home, server):
     # and only once
     r3 = json.loads(server(f"/api/events?p={PAINTER}&since={r2['total']}&epoch={r2['epoch']}&u={r2['nupdates']}")[1])
     assert r3["updates"] == []
+
+
+def cell(i, code):
+    return line({"type": "message", "message": {"role": "assistant", "content": [
+        {"type": "toolCall", "id": i, "name": "python_repl", "arguments": {"code": code}}]}})
+
+
+def test_a_prime_agent_painter_is_read_from_its_flat_log(home, server):
+    root, studio, _ = home
+    png = io.BytesIO()
+    Image.new("RGB", (8, 6), "#c0a080").save(png, "PNG")
+    (root / ".pi" / "agent" / "sessions" / "01a28d06-0000-7000-8000-000000000000.jsonl").write_text(
+        start(str(studio))
+        + cell("c1", 'r = await mcp.call_tool("easel", "paint", {"lua": "canvas{}"})\nprint(r)')
+        + result("c1", "ok")
+        + cell("c2", 'await mcp.call_tool("easel", "paint", {"lua": "stroke{}"})\n'
+                     'await mcp.call_tool("easel", "look", arguments={"crop": "1,2,3,4"})\nattach_image(p)')
+        + line({"type": "message", "message": {"role": "toolResult", "toolCallId": "c2", "isError": False, "content": [
+            {"type": "text", "text": "look.png"},
+            {"type": "image", "data": base64.b64encode(png.getvalue()).decode(), "mimeType": "image/png"}]}})
+        + cell("c3", 'await mcp.call_tool("easel", "paint", {"lua": lua})')
+        + cell("c4", "import os\nprint(os.getcwd())"))
+    listed = json.loads(server("/api/sessions")[1])
+    assert [s["p"] for s in listed if s["painter"]] == [PAINTER]
+    events = json.loads(server(f"/api/events?p={PAINTER}")[1])["events"]
+    assert [(e["kind"], e.get("code") or e.get("text")) for e in events[2:]] == [
+        ("paint", "canvas{}"), ("paint", "stroke{}"), ("look", "crop 1,2,3,4"), ("image", None),
+        ("cmd", 'await mcp.call_tool("easel", "paint", {"lua": lua})'),
+        ("cmd", "import os\nprint(os.getcwd())")]
+    assert events[2]["out"] == "ok"
+    assert events[5]["look"] == "crop 1,2,3,4"
 
 
 @pytest.mark.parametrize("failed", [False, True])
